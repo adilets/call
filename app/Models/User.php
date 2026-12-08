@@ -75,6 +75,7 @@ class User extends Authenticatable implements FilamentUser
     }
 
     public function canAccessPanel(Panel $panel): bool {
-        return true;
+        // Only staff with a role; self-registered or role-less accounts stay out.
+        return $this->hasAnyRole(['admin', 'manager', 'operator', 'client']);
     }
 }

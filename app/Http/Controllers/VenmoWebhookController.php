@@ -6,6 +6,7 @@ use Akaunting\Money\Currency;
 use Akaunting\Money\Money;
 use App\Enums\OrderStatus;
 use App\Models\Order;
+use App\Support\UsdPaymentSettlement;
 use App\Services\Sms\SmsService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -24,25 +25,13 @@ class VenmoWebhookController extends Controller
         /** @var Order|null $order */
         $order = Order::query()->find($validated['orderId']);
 
-        $order->pay_method = 'venmo';
-        $order->paid_amount = $validated['amount'];
-        $order->paid_currency = 'USD';
-
-        if ($validated['status'] == 'PARTIALLY_PAID') {
-            $order->status = OrderStatus::PartiallyPaid;
-        } else if ($validated['status'] == 'CAPTURED') {
-            $order->status = OrderStatus::Paid;
-        }
-
-        $order->payments()->create([
-            'reference' => $validated['id'],
-            'provider' => 'venmo',
-            'method' => 'venmo',
-            'amount' => $validated['amount'],
-            'currency' => 'USD',
-        ]);
-
-        $order->save();
+        UsdPaymentSettlement::apply(
+            $order,
+            'venmo',
+            (string) $validated['status'],
+            (float) $validated['amount'],
+            $validated['id'],
+        );
 
         return response()->json([
             'success' => true,

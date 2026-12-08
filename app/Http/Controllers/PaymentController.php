@@ -240,7 +240,12 @@ class PaymentController extends Controller
             'currency' => ['nullable', Rule::in($clientCurrencies)],
             'expected_amount' => 'nullable|numeric',
             'expected_currency' => 'nullable|string|max:10',
-            'shipping_method_id' => 'nullable|integer|exists:shipping_methods,id',
+            'shipping_method_id' => [
+                'nullable', 'integer',
+                Rule::exists('shipping_methods', 'id')
+                    ->where('user_id', $order->user_id)
+                    ->where('enabled', true),
+            ],
 
             'billingFirstname'  => 'required|string|max:255',
             'billingLastname'  => 'nullable|string|max:255',
@@ -282,14 +287,17 @@ class PaymentController extends Controller
 
         $validated = $request->validate($rules);
 
-        // 2) Persist currency, rate & shipping method and pay method
+        // 2) Persist currency, rate & shipping method and pay method.
+        // Amounts and rates are never taken from the browser: a payer could otherwise
+        // send expected_amount=1 (or a huge rate) and pay a fraction of the order.
+        $originalCurrency = strtoupper((string) ($order->currency ?? 'USD'));
+        $originalRate = (float) ($order->rate ?? 1.0);
+
         if (isset($validated['currency'])) {
             $order->currency = $validated['currency'];
         }
 
-        if ($request->filled('rate')) {
-            $order->rate = (float) $request->input('rate');
-        }
+        $order->rate = $this->usdRateFor((string) ($order->currency ?? 'USD'), $originalRate);
 
         if (isset($validated['shipping_method_id'])) {
             $order->shipping_method_id = (int) $validated['shipping_method_id'];
@@ -301,18 +309,30 @@ class PaymentController extends Controller
 
         $order->save();
 
-        $selectedCurrency = strtoupper((string) ($validated['currency'] ?? $order->currency ?? 'USD'));
-        $rate = (float) ($order->rate ?? 1.0);
-        $expectedCurrency = strtoupper((string) ($validated['expected_currency'] ?? ''));
-        $expectedAmount = isset($validated['expected_amount']) ? (float) $validated['expected_amount'] : null;
+        $selectedCurrency = strtoupper((string) ($order->currency ?? 'USD'));
 
-        if ($expectedCurrency === '' || $expectedAmount === null) {
-            $expectedCurrency = in_array($payMethod, ['zelle', 'venmo'], true) ? 'USD' : $selectedCurrency;
-            $expectedAmount = (float) ($order->total_price ?? 0);
-            if ($expectedCurrency === 'USD' && $selectedCurrency !== 'USD') {
-                $expectedAmount = $rate > 0 ? $expectedAmount / $rate : $expectedAmount;
-            }
+        if (in_array($payMethod, ['zelle', 'venmo'], true)) {
+            $expectedCurrency = 'USD';
+            $expectedAmount = $this->payableUsdAmount($order, $originalCurrency, $originalRate);
+        } else {
+            // Informational for other methods (each one charges from the order itself).
+            $expectedCurrency = $selectedCurrency;
+            $usd = $this->payableUsdAmount($order, $originalCurrency, $originalRate);
+            $expectedAmount = $selectedCurrency === 'USD' ? $usd : round($usd * (float) $order->rate, 2);
         }
+
+        $clientAmount = isset($validated['expected_amount']) ? (float) $validated['expected_amount'] : null;
+        if ($clientAmount !== null && abs($clientAmount - $expectedAmount) > max(0.05, $expectedAmount * 0.01)) {
+            Log::warning('PAYMENT_AMOUNT_MISMATCH', [
+                'order_id' => $order->id,
+                'pay_method' => $payMethod,
+                'server_amount' => $expectedAmount,
+                'client_amount' => $clientAmount,
+                'client_currency' => $validated['expected_currency'] ?? null,
+                'ip' => $request->ip(),
+            ]);
+        }
+
         $order->expected_currency = $expectedCurrency;
         $order->expected_amount = round($expectedAmount, 2);
         $order->save();
@@ -884,5 +904,45 @@ class PaymentController extends Controller
             'details' => $details,
             'amount' => $amount,
         ]);
+    }
+    /** USD -> currency rate from our own table (what the checkout page shows). */
+    private function usdRateFor(string $currency, float $fallback): float
+    {
+        $currency = strtoupper($currency);
+        if ($currency === 'USD') {
+            return 1.0;
+        }
+
+        $rate = (float) CurrencyRate::query()
+            ->where('source', 'USD')
+            ->where('currency', $currency)
+            ->value('rate');
+
+        return $rate > 0 ? $rate : ($fallback > 0 ? $fallback : 1.0);
+    }
+
+    /**
+     * Amount in USD the payer must send for Zelle/Venmo - the same number the checkout
+     * page displays: items + chosen shipping, or for item-less links the order total
+     * converted with the order's own rate.
+     */
+    private function payableUsdAmount(Order $order, string $originalCurrency, float $originalRate): float
+    {
+        $itemsUsd = (float) $order->items()->get()->sum(fn ($i) => (float) ($i->qty ?? 0) * (float) ($i->unit_price ?? 0));
+
+        if ($itemsUsd > 0) {
+            $methods = ShippingMethod::query()
+                ->where('user_id', $order->user_id)
+                ->where('enabled', true)
+                ->orderBy('name')
+                ->get();
+            $shipping = $methods->firstWhere('id', $order->shipping_method_id) ?? $methods->first();
+
+            return round($itemsUsd + (float) ($shipping->cost ?? 0), 2);
+        }
+
+        $total = (float) ($order->total_price ?? 0);
+
+        return round($originalCurrency !== 'USD' && $originalRate > 0 ? $total / $originalRate : $total, 2);
     }
 }

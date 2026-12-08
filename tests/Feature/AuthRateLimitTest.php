@@ -40,6 +40,10 @@ class AuthRateLimitTest extends TestCase
 
     public function test_register_is_throttled_per_ip(): void
     {
+        if (! \Laravel\Fortify\Features::enabled(\Laravel\Fortify\Features::registration())) {
+            $this->markTestSkipped("Registration is disabled.");
+        }
+
         for ($i = 0; $i < 3; $i++) {
             $this->post('/register', ['email' => 'not-an-email'])
                 ->assertStatus(302);
