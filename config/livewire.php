@@ -69,7 +69,9 @@ return [
         // mimes checks the detected content type, so renamed .php files are rejected too.
         'rules' => ['required', 'file', 'max:12288', 'mimes:jpg,jpeg,png,webp,gif,csv,txt,xlsx,xls'],
         'directory' => null,   // Example: 'tmp'                      | Default: 'livewire-tmp'
-        'middleware' => null,  // Example: 'throttle:5,1'             | Default: 'throttle:60,1'
+        // Uploads only happen inside the admin panel; without auth anyone could get a
+        // signed upload URL from the login page and drop files on our disk.
+        'middleware' => ['throttle:60,1', 'auth'],
         'preview_mimes' => [   // Supported file types for temporary pre-signed file URLs...
             'png', 'gif', 'bmp', 'svg', 'wav', 'mp4',
             'mov', 'avi', 'wmv', 'mp3', 'm4a',
